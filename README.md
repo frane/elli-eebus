@@ -15,6 +15,8 @@ Control an Elli wallbox over **EEBUS** from Python: status, power limits, failsa
 
 The Elli Charger 2 reports the car, its current per phase and the charged energy only while a car is plugged in, and no energy meter over EEBUS. Use Modbus ([elli-2-modbus](https://github.com/frane/elli-2-modbus)) if you need those all the time.
 
+The first generation lists the car as a device of its own. Right after a connection it may not list a car that was already plugged in, so elli-eebus reports the plug state as unknown at first and asks the wallbox for its device list again after 10, 30 and 60 seconds. If a car turns up, the limit you set is written to it; if not, the state becomes unplugged. With the logger `ellieebus` at debug level you see each step.
+
 ## Pairing
 
 1. Run any `elli-eebus` command with the wallbox's SKI (see `elli-eebus discover` or the wallbox UI). elli-eebus announces itself on the network as "elli-eebus".

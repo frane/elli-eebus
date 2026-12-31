@@ -15,6 +15,8 @@ Elli-Wallbox per **EEBUS** aus Python steuern: Status, Leistungslimit, Failsafe-
 
 Die Elli Charger 2 meldet über EEBUS das Auto, die Ströme pro Phase und die geladene Energie nur, solange ein Auto angesteckt ist, und keinen Energiezähler. Wer das immer braucht: Modbus ([elli-2-modbus](https://github.com/frane/elli-2-modbus)).
 
+Die erste Generation führt das Auto als eigenes Gerät. Direkt nach dem Verbindungsaufbau kann darin ein Auto fehlen, das schon angesteckt war. elli-eebus meldet den Steckzustand deshalb zuerst als unbekannt und fragt die Geräteliste nach 10, 30 und 60 Sekunden erneut ab. Taucht ein Auto auf, bekommt es das gesetzte Limit; sonst wird der Zustand „nicht angesteckt“. Mit dem Logger `ellieebus` auf Debug-Level sieht man jeden Schritt.
+
 ## Koppeln
 
 1. Einen beliebigen `elli-eebus`-Befehl mit der SKI der Wallbox starten (siehe `elli-eebus discover` oder die Weboberfläche der Wallbox). elli-eebus meldet sich im Netz als „elli-eebus“.

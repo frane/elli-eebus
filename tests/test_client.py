@@ -11,6 +11,7 @@ from pyeebus.spine import Role
 from pyeebus.usecases import LPC, LoadLimit
 
 from ellieebus import ElliEebus, ElliError
+from ellieebus import client as client_module
 from ellieebus.simulator import SimulatedElli
 
 NODE = {"announce": False, "discover": False, "host": "127.0.0.1"}
@@ -260,6 +261,30 @@ async def test_first_generation_never_writes_an_unknown_maximum(tmp_path):
         await evse.stop()
 
 
+async def test_first_generation_writes_the_wanted_limit_before_the_maximum_is_known(tmp_path):
+    """A wanted limit needs no maximum: it is written right after plug-in, also while the
+    wallbox still sends permitted value sets without values (ha-elli #4, #5)."""
+    evse = SimulatedEVSE(Identity.create("gen1-empty-wanted"), port=0, **NODE)
+    await evse.start()
+    elli = client(evse.service.ski, evse.service.node.port, tmp_path)
+    trust_each_other(evse.service, elli)
+    await elli.start()
+    try:
+        await elli.wait_connected(5)
+        await wait_for(lambda: elli.status().profile == "opev")
+        await elli.set_power_limit(8 * 230 * 3)  # no car: kept
+        evse.plug_in()
+        _starts_at_minimum(evse)
+        f = evse.ev.feature("ElectricalConnection", Role.SERVER)
+        f.data["electricalConnectionPermittedValueSetListData"] = {
+            "electricalConnectionPermittedValueSetData": [
+                {"electricalConnectionId": 0, "parameterId": p} for p in range(4)]}
+        await wait_for(lambda: evse.limits["obligation"] == [8, 8, 8])
+    finally:
+        await elli.stop()
+        await evse.stop()
+
+
 async def test_elli_charger_2_reports_the_car_only_while_plugged_in(elli2):
     """The Elli Charger 2 shows an EV entity while a car is plugged in and removes it afterwards."""
     sim, elli = elli2
@@ -272,3 +297,90 @@ async def test_elli_charger_2_reports_the_car_only_while_plugged_in(elli2):
     sim.device.remove_entity(ev)
     status = await wait_for(lambda: (s := elli.status()).vehicle_connected is False and s)
     assert status.charge_state == "unplugged" and status.charging is False
+
+
+def _hide_vehicle_in_first_description(evse: SimulatedEVSE) -> list[int]:
+    """ha-elli #5: the first description after connecting leaves out a car that was plugged
+    in before. Returns the list of reads, for counting."""
+    real = evse.device.detailed_discovery
+    reads: list[int] = []
+
+    def describe():
+        reads.append(1)
+        data = real()
+        if len(reads) == 1 and evse.ev is not None:
+            ev = tuple(evse.ev.entity)
+            data["entityInformation"] = [
+                i for i in data["entityInformation"]
+                if tuple(i["description"]["entityAddress"]["entity"]) != ev]
+            data["featureInformation"] = [
+                f for f in data["featureInformation"]
+                if tuple(f["description"]["featureAddress"]["entity"]) != ev]
+        return data
+
+    evse.device.detailed_discovery = describe
+    return reads
+
+
+@pytest.fixture
+def quick_rediscovery(monkeypatch):
+    monkeypatch.setattr(client_module, "REDISCOVER_AFTER", (0.3, 0.6, 0.9))
+    monkeypatch.setattr(client_module, "REDISCOVER_SETTLE", 0.3)
+
+
+async def test_first_generation_car_plugged_in_before_connecting(tmp_path, quick_rediscovery):
+    """ha-elli #5: a car plugged in before the connection is shown as unknown, not unplugged,
+    and found by reading the description again; the wanted limit is written then."""
+    evse = SimulatedEVSE(Identity.create("gen1-early"), port=0, **NODE)
+    await evse.start()
+    evse.plug_in()
+    _starts_at_minimum(evse)
+    reads = _hide_vehicle_in_first_description(evse)
+    elli = client(evse.service.ski, evse.service.node.port, tmp_path)
+    elli._state.current_limit = 10  # wanted before this start
+    trust_each_other(evse.service, elli)
+    await elli.start()
+    try:
+        await elli.wait_connected(5)
+        status = await wait_for(lambda: (s := elli.status()).profile == "opev" and s)
+        assert status.vehicle_connected is None and status.charge_state == "unknown"
+        assert status.charging is None
+        assert status.wanted_power_limit == 10 * 230 * 3
+        await wait_for(lambda: evse.limits["obligation"] == [10, 10, 10])
+        status = elli.status()
+        assert status.vehicle_connected and status.charge_state == "active"
+        assert len(reads) >= 2, "found by a repeated read"
+        assert status.max_power == status.max_current * 230 * 3
+        evse.unplug()
+        await wait_for(lambda: elli.status().charge_state == "unplugged")
+        # The current range comes with the EV only: remembered, also for the next start.
+        assert elli.status().max_current == status.max_current
+        assert elli.status().max_power == status.max_power
+        await wait_for(lambda: "current_range" in (tmp_path / "state.json").read_text())
+        again = client(evse.service.ski, evse.service.node.port, tmp_path)
+        assert again._state.current_range == [status.min_current, status.max_current]
+    finally:
+        await elli.stop()
+        await evse.stop()
+
+
+async def test_first_generation_without_car_becomes_unplugged(tmp_path, quick_rediscovery):
+    """No car in the repeated reads either: unplugged. A car plugged in later still counts."""
+    evse = SimulatedEVSE(Identity.create("gen1-empty-bay"), port=0, **NODE)
+    await evse.start()
+    elli = client(evse.service.ski, evse.service.node.port, tmp_path)
+    trust_each_other(evse.service, elli)
+    await elli.start()
+    try:
+        await elli.wait_connected(5)
+        await wait_for(lambda: elli.status().profile == "opev")
+        assert elli.status().charge_state == "unknown"
+        await wait_for(lambda: elli.status().charge_state == "unplugged")
+        assert elli.status().vehicle_connected is False
+        evse.plug_in()
+        await wait_for(lambda: elli.status().vehicle_connected)
+        evse.unplug()
+        await wait_for(lambda: elli.status().charge_state == "unplugged")
+    finally:
+        await elli.stop()
+        await evse.stop()

@@ -22,7 +22,7 @@ from typing import Any, Self
 from pyeebus.service import EebusService
 from pyeebus.ship import Identity, RemoteAbortError, ShipError, TrustStore, normalize_ski
 from pyeebus.spine import Change, Event, EventType, RemoteDevice, RemoteEntity, Role
-from pyeebus.spine.device import partial_filter
+from pyeebus.spine.device import FN_DETAILED_DISCOVERY, partial_filter
 from pyeebus.spine.model import scaled_number, scaled_value
 from pyeebus.usecases import (
     EVCC,
@@ -42,6 +42,11 @@ _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_PORT = 4711  # the Elli's SHIP port
 NOMINAL_VOLTAGE = 230.0
+# First generation: seconds after a connection at which the wallbox's description is read
+# again while it shows no vehicle. A car plugged in before the connection was not always
+# reported (ha-elli #5); a later read may show it.
+REDISCOVER_AFTER = (10.0, 30.0, 60.0)
+REDISCOVER_SETTLE = 5.0  # s to wait for the last reply
 
 
 class ElliError(Exception):
@@ -83,6 +88,9 @@ class ElliStatus:
     # Current is flowing. "active" comes already while the car waits for authorization.
     charging: bool | None = None
     heartbeat_ok: bool | None = None  # the wallbox is alive (EEBUS heartbeat)
+    # First generation: the limit (W) this client applies on every plug-in, None = unrestricted.
+    # It is kept while no vehicle is connected, when the wallbox has nowhere to take it.
+    wanted_power_limit: float | None = None
 
 
 Listener = Callable[[ElliStatus], None]
@@ -96,6 +104,8 @@ class _State:
     # First generation: the current limit (A per phase) the user wants, None = unrestricted.
     # Its limits live on the EV entity, which the wallbox recreates on every plug-in.
     current_limit: float | None = None
+    # First generation: [min, max] A per phase, reported only while a car is plugged in.
+    current_range: list[float | None] | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -136,6 +146,9 @@ class ElliEebus:
         self._evsecc = EVSECC(cem, self._on_event).setup()
         self._evcc = EVCC(cem, self._on_event).setup()
         self._ev_seen = False  # the wallbox has shown an EV entity: no EV = unplugged
+        self._ev_this_connection = False  # an EV was shown since the connection came up
+        self._ev_checked = False  # first generation: the description was read again, no EV
+        self._rediscover_task: asyncio.Task | None = None
         self._evcem = EVCEM(cem, self._on_event).setup()
         self._opev = OPEV(cem, self._on_event).setup()
         self._lpc = LPC(cem, self._on_event).setup()
@@ -151,6 +164,7 @@ class ElliEebus:
         self._release: asyncio.Task | None = None
         self._state = self._load_state()
         self._state_lock = threading.Lock()
+        self._state_seq = self._state_written = 0
         self._reapply = False  # first generation: write the wanted limit once the EV is readable
         self._reapply_task: asyncio.Task | None = None
         self._last_status: ElliStatus | None = None
@@ -177,7 +191,7 @@ class ElliEebus:
             self._dialer = asyncio.create_task(self._dial_loop())
 
     async def stop(self) -> None:
-        for task in (self._dialer, self._release, self._reapply_task):
+        for task in (self._dialer, self._release, self._reapply_task, self._rediscover_task):
             if task is not None:
                 task.cancel()
         await self.service.stop()
@@ -236,8 +250,41 @@ class ElliEebus:
         def on_disconnected(ski):
             inner(ski)
             self._connected.clear()
+            self._ev_this_connection = False
+            self._ev_checked = False
+            if self._rediscover_task is not None:
+                self._rediscover_task.cancel()
+                self._rediscover_task = None
+            _LOGGER.debug("wallbox disconnected")
             self._notify()
         return on_disconnected
+
+    async def _rediscover(self) -> None:
+        """First generation: read the wallbox's description again while it shows no vehicle
+        (ha-elli #5). An EV in a later reply counts as a plug-in: the limit is written."""
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        try:
+            for n, at in enumerate(REDISCOVER_AFTER, 1):
+                await asyncio.sleep(max(0.0, start + at - loop.time()))
+                device = self._device()
+                if device is None or self._ev() is not None:
+                    return
+                _LOGGER.debug("no vehicle reported %.0f s after connecting: reading the wallbox's "
+                              "description again (%d/%d)", at, n, len(REDISCOVER_AFTER))
+                self.service.device.node_management.read(device.node_management, FN_DETAILED_DISCOVERY)
+            await asyncio.sleep(REDISCOVER_SETTLE)
+            if self._device() is not None and self._ev() is None:
+                _LOGGER.debug("still no vehicle after %d reads of the description: unplugged",
+                              len(REDISCOVER_AFTER))
+                self._ev_checked = True
+                self._notify()
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001 - best effort, the plug-in event still works
+            _LOGGER.debug("reading the description again failed: %r", err)
+            self._ev_checked = True
+            self._notify()
 
     # --- entities ---------------------------------------------------------------------------
 
@@ -296,9 +343,20 @@ class ElliEebus:
         elif event.type == EventType.DATA and event.function and event.function.startswith("electricalConnection"):
             self._notify()
         if event.type == EventType.ENTITY and event.change == Change.ADD and event.entity is not None \
+                and event.entity.type == "EVSE" and self.profile == "opev" and self._ev() is None \
+                and (self._rediscover_task is None or self._rediscover_task.done()):
+            self._ev_checked = False
+            self._rediscover_task = asyncio.create_task(self._rediscover())
+        if event.type == EventType.ENTITY and event.change == Change.ADD and event.entity is not None \
                 and event.entity.type == "EV":
+            _LOGGER.debug("vehicle reported by the wallbox%s", "" if self._rediscover_task is None
+                          or self._rediscover_task.done() else " (in a repeated read of its description)")
             self._reapply = True
             self._ev_seen = True
+            self._ev_this_connection = True
+        if event.type == EventType.ENTITY and event.change == Change.REMOVE and event.entity is not None \
+                and event.entity.type == "EV":
+            _LOGGER.debug("vehicle removed by the wallbox (unplugged)")
         if self._reapply and event.type == EventType.DATA and event.entity is not None \
                 and event.entity.type == "EV" and event.function in (
                     "loadControlLimitListData", "electricalConnectionPermittedValueSetListData") \
@@ -321,9 +379,11 @@ class ElliEebus:
         if wanted is None and high is None:
             return  # the maximum is not known (yet): leave the wallbox alone (ha-elli #4)
         self._reapply = False
+        _LOGGER.debug("vehicle plugged in: writing %s", f"{wanted:g} A per phase" if wanted is not None
+                      else f"the maximum {max(high):g} A (no limit)")
+        values = [wanted] * 3 if wanted is not None else high
         try:
-            await self._opev.write_load_control_limits(
-                ev, [PhaseLimit(p, wanted if wanted is not None else h) for p, h in zip("abc", high)])
+            await self._opev.write_load_control_limits(ev, [PhaseLimit(p, v) for p, v in zip("abc", values)])
         except Exception as err:  # noqa: BLE001 - retried on the next plug-in
             _LOGGER.warning("could not set the charging current after plug-in: %s", err)
 
@@ -419,6 +479,10 @@ class ElliEebus:
                 values["power_limit"] = amps * NOMINAL_VOLTAGE * len(lims)
                 values["power_limit_active"] = any(
                     lim.is_active and lim.value < high - 0.05 for lim, high in zip(lims, rng[1]))
+        elif self.profile == "opev" and not self._ev_this_connection and not self._ev_checked:
+            # First generation right after connecting: a car plugged in before may not be
+            # reported yet (ha-elli #5). Unknown until a repeated read shows no vehicle.
+            values.update(vehicle_connected=None, charge_state="unknown")
         elif self.profile == "opev" or self._ev_seen:
             values.update(vehicle_connected=False, charge_state="unplugged")
         if values.get("vehicle_connected") is False:
@@ -427,6 +491,24 @@ class ElliEebus:
             values["charging"] = max(values["currents"]) >= 1.0
         elif values.get("vehicle_connected"):
             values["charging"] = False  # no current reported (yet)
+        if values.get("profile") == "opev":
+            # The first generation reports its current range only on the EV entity, i.e. while a
+            # car is plugged in. Remember it, and give it as power too (ha-elli #5: 11 kW boxes).
+            known = self._state.current_range
+            if (values.get("max_current") or 0) >= 6:  # below the IEC 61851 minimum: not real
+                seen = [values.get("min_current"), values["max_current"]]
+                if seen != known:
+                    self._state.current_range = seen
+                    self._save_state()
+            elif known:
+                values.update(min_current=known[0], max_current=known[1])
+            if "max_power" not in values and values.get("max_current"):
+                phases = self._phases()
+                values["max_power"] = round(values["max_current"] * NOMINAL_VOLTAGE * phases, 1)
+                if values.get("min_current"):
+                    values["min_power"] = round(values["min_current"] * NOMINAL_VOLTAGE * phases, 1)
+        if values.get("profile") == "opev" and self._state.current_limit is not None:
+            values["wanted_power_limit"] = round(self._state.current_limit * NOMINAL_VOLTAGE * self._phases(), 1)
         if "power" not in values and values.get("currents"):
             # The first generation reports currents but no power (evcc computes it the same way).
             voltages = values.get("voltages") or ()
@@ -583,20 +665,30 @@ class ElliEebus:
         path = self.state_dir / "state.json"
         try:
             data = json.loads(path.read_text())
-            return _State(limit_until=data.get("limit_until"), current_limit=data.get("current_limit"))
+            return _State(limit_until=data.get("limit_until"), current_limit=data.get("current_limit"),
+                          current_range=data.get("current_range"))
         except (OSError, ValueError):
             return _State()
 
     def _save_state(self) -> None:
-        text = json.dumps({"limit_until": self._state.limit_until, "current_limit": self._state.current_limit})
+        text = json.dumps({"limit_until": self._state.limit_until, "current_limit": self._state.current_limit,
+                           "current_range": self._state.current_range})
+        self._state_seq += 1
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            self._write_state(text)
+            self._write_state(text, self._state_seq)
         else:  # not on the event loop (Home Assistant flags blocking file access)
-            loop.run_in_executor(None, self._write_state, text)
+            loop.run_in_executor(None, self._write_state, text, self._state_seq)
 
-    def _write_state(self, text: str) -> None:
+    def _write_state(self, text: str, seq: int) -> None:
+        # Executor threads may run out of order: an older state never overwrites a newer one.
+        # Written to a temporary file first, so a reader never sees a half written file.
         with contextlib.suppress(OSError), self._state_lock:
+            if seq < self._state_written:
+                return
+            self._state_written = seq
             self.state_dir.mkdir(parents=True, exist_ok=True)
-            (self.state_dir / "state.json").write_text(text)
+            tmp = self.state_dir / "state.json.tmp"
+            tmp.write_text(text)
+            tmp.replace(self.state_dir / "state.json")
